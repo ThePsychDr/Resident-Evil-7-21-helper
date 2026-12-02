@@ -1,374 +1,289 @@
-"""Tests for the RE7 '21' odds math.
-
-Run from the repo root:
-    python3 -m unittest discover tests
-
-The core check is an independent brute-force model: enumerate EVERY ordering of
-the cards you can't see, deal the opponent's face-down card first, then play the
-rest of the round card by card.  Every ordering is equally likely (the 11-card
-deck is shuffled), so averaging over orderings gives the exact probabilities the
-solver's faster recursive code must reproduce.
-"""
-import itertools
-import json
-import os
-import sys
+import math
+import random
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
+from re7_21 import odds, rules, sim, trumps
+from re7_21.data import CARD_VALUES, OPPONENTS
+from re7_21.odds import View
 
-import re7_helper_latest as solver  # noqa: E402
-
-FULL_DECK = list(range(1, 12))
-EPS = 1e-9
-
-
-# ----------------------------------------------------------------------------
-# Independent reference model (deliberately naive — no memoisation, no tricks)
-# ----------------------------------------------------------------------------
-def ref_outcome(you, opp, target):
-    """Win/tie/loss written straight from the rule: closest to target without
-    going over wins; if both go over, the smaller total wins."""
-    you_ok, opp_ok = you <= target, opp <= target
-    if you_ok and opp_ok:
-        return "win" if you > opp else "loss" if you < opp else "tie"
-    if you_ok != opp_ok:
-        return "win" if you_ok else "loss"
-    return "win" if you < opp else "loss" if you > opp else "tie"
+ATTACKER = OPPONENTS["attacker"].settings
+STORY_R1 = OPPONENTS["story_r1"].settings
+BOSS = OPPONENTS["last_boss"].settings
 
 
-def ref_opponent_play(total, cards, draw_prob, target):
-    """Opponent draws cards from `cards` in order, drawing with probability
-    draw_prob(total) each time.  Returns {final_total: prob}."""
-    if total > target or not cards:
-        return {total: 1.0}
-    p = draw_prob(total)
-    if p <= 0.001:
-        return {total: 1.0}
-    if p >= 0.999:
-        p = 1.0
-    out = {}
-    if p < 1.0:
-        out[total] = 1.0 - p
-    for t, q in ref_opponent_play(total + cards[0], cards[1:], draw_prob, target).items():
-        out[t] = out.get(t, 0.0) + p * q
-    return out
+def total(o: odds.Outcome) -> float:
+    return o.win + o.tie + o.loss
 
 
-def ref_round(you_total, opp_visible, unseen, draw_prob, target, you_hit,
-              opp_hidden=None, opp_stays=False, player_vis_for_ai=None):
-    """Exact win/tie/loss by enumerating all orderings of `unseen`.
-
-    Ordering = [opponent hidden card (if unknown)] + [your hit card (if hitting)]
-               + [cards the opponent would draw, in order].
-    """
-    res = {"win": 0.0, "tie": 0.0, "loss": 0.0}
-    perms = list(itertools.permutations(unseen))
-    if not perms:
-        perms = [()]
-    w = 1.0 / len(perms)
-    for perm in perms:
-        perm = list(perm)
-        if opp_hidden is None:
-            if not perm:
-                hidden = 0
-            else:
-                hidden = perm.pop(0)
-        else:
-            hidden = opp_hidden
-        you = you_total
-        if you_hit:
-            if not perm:
-                continue
-            you += perm.pop(0)
-        seen_by_ai = you if player_vis_for_ai is None else player_vis_for_ai
-        opp_start = opp_visible + hidden
-        if opp_stays:
-            dist = {opp_start: 1.0}
-        else:
-            dist = ref_opponent_play(opp_start, perm, lambda t: draw_prob(t, seen_by_ai), target)
-        for t, q in dist.items():
-            res[ref_outcome(you, t, target)] += w * q
-    return res
+def dealt(rng, player, dealer_up, dead=()):
+    """A round with fixed visible cards and a random dealer face-down card."""
+    deck = [c for c in CARD_VALUES if c not in list(player) + [dealer_up] + list(dead)]
+    rng.shuffle(deck)
+    hidden = deck.pop()
+    return trumps.Round(player=rules.Side(cards=list(player)), dealer=rules.Side(cards=[hidden, dealer_up]),
+                        deck=deck, dead=list(dead))
 
 
-def ref_opp_distribution(opp_visible, unseen, draw_prob, target, opp_hidden=None):
-    out = {}
-    perms = list(itertools.permutations(unseen)) or [()]
-    for perm in perms:
-        perm = list(perm)
-        hidden = perm.pop(0) if opp_hidden is None else opp_hidden
-        for t, q in ref_opponent_play(opp_visible + hidden, perm, draw_prob, target).items():
-            out[t] = out.get(t, 0.0) + q / len(perms)
-    return out
+class NextCardTest(unittest.TestCase):
+    def test_uniform_over_unseen(self):
+        v = View(player_cards=[7, 8], dealer_up=[9])
+        b = v.hidden_belief()
+        nxt = odds.next_card_odds(v.unseen(), b)
+        self.assertEqual(sorted(nxt), [1, 2, 3, 4, 5, 6, 10, 11])
+        for p in nxt.values():
+            self.assertAlmostEqual(p, 1 / 8)
+
+    def test_known_face_down_card_cannot_be_drawn(self):
+        v = View(player_cards=[7, 8], dealer_up=[9], belief={10: 1.0})
+        nxt = odds.next_card_odds(v.unseen(), v.hidden_belief())
+        self.assertAlmostEqual(nxt[10], 0.0)
+        self.assertAlmostEqual(nxt[11], 1 / 7)
+
+    def test_bust_odds(self):
+        a = odds.analyze(View(player_cards=[7, 8], dealer_up=[9]), ATTACKER)
+        self.assertAlmostEqual(a.bust_if_draw, 2 / 8)       # 10 or 11
+        self.assertAlmostEqual(a.exact_if_draw, 1 / 8)      # the 6
 
 
-def unseen_after(*known):
-    k = [c for group in known for c in group]
-    return [c for c in FULL_DECK if c not in k]
+class AnalysisTest(unittest.TestCase):
+    def test_outcomes_are_distributions(self):
+        for cards, up in (([7, 8], [9]), ([2, 3], [1]), ([10, 11], [6]), ([1, 5], [11, 4])):
+            a = odds.analyze(View(player_cards=cards, dealer_up=up), ATTACKER)
+            for o in (a.stay, a.draw, a.stand):
+                self.assertAlmostEqual(total(o), 1.0, places=9)
+            self.assertAlmostEqual(sum(a.dealer_final_if_stay.values()), 1.0, places=9)
+
+    def test_best_play_beats_fixed_policies(self):
+        v = View(player_cards=[4, 9], dealer_up=[7])
+        a = odds.analyze(v, ATTACKER)
+        best = max(a.stay.ev, a.draw.ev)
+        for stop_at in range(12, 22):
+            fixed = odds.evaluate_policy(v, ATTACKER, lambda pt, *_: "draw" if pt < stop_at else "stay")
+            self.assertGreaterEqual(best + 1e-9, fixed.ev, stop_at)
+
+    def test_twenty_one_should_not_draw(self):
+        a = odds.analyze(View(player_cards=[10, 11], dealer_up=[5]), ATTACKER)
+        self.assertEqual(a.best, "stay")
+        self.assertAlmostEqual(a.bust_if_draw, 1.0)
+
+    def test_stay_ends_round_after_dealer_stayed(self):
+        v = View(player_cards=[9, 10], dealer_up=[8], dealer_stayed_last=True)
+        a = odds.analyze(v, ATTACKER)
+        self.assertEqual(a.stay, a.stand)
+
+    def test_dealer_final_if_stay_stops_when_dealer_already_stayed(self):
+        v = View(player_cards=[7, 8], dealer_up=[9], player_table=["Goal_24"],
+                 dealer_stayed_last=True, belief={5: 1.0})
+        a = odds.analyze(v, ATTACKER)
+        self.assertEqual(a.dealer_final_if_stay, {14: 1.0})
+        self.assertAlmostEqual(a.stay.win, 1.0)
+        v2 = View(player_cards=[7, 8], dealer_up=[9], dealer_stayed_last=True, belief={1: 0.25, 4: 0.75})
+        self.assertEqual(odds.dealer_final_distribution(v2, ATTACKER), {10: 0.25, 13: 0.75})
+
+    def test_bets_scale_ev(self):
+        v = View(player_cards=[9, 10], dealer_up=[8])
+        base = odds.analyze(v, ATTACKER)
+        raised = odds.analyze(View(player_cards=[9, 10], dealer_up=[8], player_table=["BetUp_2"]), ATTACKER)
+        self.assertEqual(raised.dealer_bet, 3)
+        self.assertAlmostEqual(raised.stand.ev, 3 * base.stand.win - base.stand.loss)
+
+    def test_dead_silence_blocks_drawing(self):
+        a = odds.analyze(View(player_cards=[2, 3], dealer_up=[9], dealer_table=["DeadSilence"]), BOSS)
+        self.assertIsNone(a.draw)
+        self.assertEqual(a.best, "stay")
 
 
-def assert_dist_close(tc, got, want):
-    keys = set(got) | set(want)
-    for k in keys:
-        tc.assertAlmostEqual(got.get(k, 0.0), want.get(k, 0.0), delta=EPS, msg=f"total {k}")
+class ExactMatchesSimulationTest(unittest.TestCase):
+    """The exact search and the simulator implement the same rules."""
+
+    def check(self, settings_key, player, up, stop_at, n=40000, seed=11):
+        opp = OPPONENTS[settings_key]
+        exact = odds.evaluate_policy(View(player_cards=player, dealer_up=[up]), opp.settings,
+                                     lambda pt, *_: "draw" if pt < stop_at else "stay")
+        rng = random.Random(seed)
+        pol = sim.threshold_policy(stop_at)
+        s = sim.summarize([sim.play_round(rng, opp, pol, rnd=dealt(rng, player, up)) for _ in range(n)])
+        for got, want in ((s.win, exact.win), (s.tie, exact.tie), (s.loss, exact.loss)):
+            se = math.sqrt(max(want * (1 - want), 1e-6) / n)
+            self.assertLess(abs(got - want), 4.5 * se + 1e-9, (settings_key, got, want))
+
+    def test_gray_zone_dealer(self):
+        self.check("tricky", [7, 8], 9, 17)
+
+    def test_chicken_dealer(self):
+        self.check("defence", [3, 9], 6, 16)
+
+    def test_sharp_dealer(self):
+        self.check("last_boss", [2, 10], 4, 18)
+
+    def test_dealer_final_distribution_matches(self):
+        opp = OPPONENTS["attacker_p"]
+        v = View(player_cards=[6, 10], dealer_up=[3])
+        dist = odds.dealer_final_distribution(v, opp.settings)
+        rng = random.Random(3)
+        n = 30000
+        counts = {}
+        for _ in range(n):
+            r = sim.play_round(rng, opp, lambda view: "stay", rnd=dealt(rng, [6, 10], 3))
+            counts[r.dealer_total] = counts.get(r.dealer_total, 0) + 1
+        for t, p in dist.items():
+            se = math.sqrt(max(p * (1 - p), 1e-6) / n)
+            self.assertLess(abs(counts.get(t, 0) / n - p), 4.5 * se, t)
 
 
-def assert_wtl_close(tc, got, want):
-    for k in ("win", "tie", "loss"):
-        tc.assertAlmostEqual(got[k], want[k], delta=EPS, msg=k)
+class BeliefTest(unittest.TestCase):
+    def test_dealer_staying_low_is_unlikely(self):
+        v = View(player_cards=[7, 8], dealer_up=[9])
+        b = odds.observe_dealer_action(v.hidden_belief(), False, v, ATTACKER)
+        # under the take border (11) the dealer always draws, so a stay on 9 rules out a face-down 1
+        self.assertLess(b[1], 0.01)
+        self.assertGreater(b[10] + b[11], b[2] + b[3])
+        self.assertAlmostEqual(sum(b.values()), 1.0)
+
+    def test_contradiction_keeps_a_belief(self):
+        v = View(player_cards=[7, 8], dealer_up=[9], belief={1: 1.0})
+        b = odds.observe_dealer_action(v.hidden_belief(), False, v, ATTACKER, noise=0.0)
+        self.assertEqual(b, {1: 1.0})
+
+    def test_observed_card_leaves_the_belief(self):
+        b = odds.observe_card({1: 0.5, 2: 0.25, 3: 0.25}, 1)
+        self.assertEqual(b, {2: 0.5, 3: 0.5})
+
+    def test_scripted_opening(self):
+        b, notes = odds.opening_belief([5, 6], 11)
+        self.assertGreater(b[3] + b[4], 0.95)
+        self.assertTrue(notes)
+        b, notes = odds.opening_belief([5, 6], 3)     # 3 face-up: the face-down card would be 11
+        self.assertGreater(b[11], 0.9)
+
+    def test_saw_round_deal(self):
+        b, notes = odds.opening_belief([1, 2], 4, story_round=3)
+        self.assertGreater(b[11], 0.95)
+        b, notes = odds.opening_belief([1, 2], 4, story_round=1)   # not a round-1 deal
+        self.assertFalse(notes)
+
+    def test_no_scripted_match_is_uniform(self):
+        b, notes = odds.opening_belief([2, 9], 4)
+        self.assertFalse(notes)
+        self.assertEqual(len(b), 8)
+        for w in b.values():
+            self.assertAlmostEqual(w, 1 / 8)
 
 
-# A spread of opponent AIs: hard threshold, gray-zone, chicken, real profiles.
-AIS = {
-    "threshold17": solver.BankerAI(17, 17, False, 17, 21, 1, 12),
-    "grayzone": solver.BankerAI(15, 19, False, 16, 21, 1, 13),
-    "chicken": solver.BankerAI(14, 17, True, 18, 21, 1, 14),
-    "tally_basic": solver.BANKER_AI_PROFILES["tally_basic"],
-    "mr_big_head": solver.BANKER_AI_PROFILES["mr_big_head"],
-}
+class TrumpWhatIfTest(unittest.TestCase):
+    def test_draw_specific_card(self):
+        v = View(player_cards=[7, 9], dealer_up=[2], player_hand=["Draw_5"])
+        adv = odds.trump_what_if(v, "Draw_5", ATTACKER)
+        self.assertIsNotNone(adv.outcome)
+        self.assertGreater(adv.gain, 0)        # 21 most of the time
+        self.assertIn("dealer's face-down card", adv.detail)
 
-# (your cards, opponent face-up cards, dead cards, target)
-SCENARIOS = [
-    ([6, 10], [9], [], 21),
-    ([2, 3], [11], [], 21),
-    ([10, 9], [8, 7], [], 21),      # opponent showing 15 — high visible total
-    ([4, 5], [10, 8], [], 21),      # opponent showing 18 — hidden card can bust them
-    ([7, 8], [3], [1, 2], 21),      # dead cards
-    ([11, 9, 3], [6], [], 24),      # Go for 24 active
-    ([11, 10], [5], [], 17),        # Go for 17 active, you're already bust
-    ([9, 8, 7], [5, 1], [], 21),    # you're bust (24)
-]
+    def test_draw_card_already_out(self):
+        v = View(player_cards=[5, 9], dealer_up=[2], player_hand=["Draw_5"])
+        self.assertIsNone(odds.trump_what_if(v, "Draw_5", ATTACKER).outcome)
 
+    def test_return_and_goal(self):
+        v = View(player_cards=[9, 8, 10], dealer_up=[6], player_hand=["Return", "Goal_27"])
+        ret = odds.trump_what_if(v, "Return", ATTACKER)
+        self.assertGreater(ret.gain, 0.5)      # 27 -> 17
+        goal = odds.trump_what_if(v, "Goal_27", ATTACKER)
+        self.assertGreater(goal.gain, 0.5)     # 27 becomes a perfect total
 
-class TestRules(unittest.TestCase):
-    def test_round_outcome_truth_table(self):
-        for target in (17, 21, 24, 27):
-            for you in range(2, 40):
-                for opp in range(2, 40):
-                    self.assertEqual(
-                        solver.resolve_round_outcome(you, opp, target).lower(),
-                        ref_outcome(you, opp, target), (you, opp, target))
+    def test_remove_takes_dealer_card_out(self):
+        v = View(player_cards=[9, 10], dealer_up=[11, 3], player_hand=["Remove"])
+        adv = odds.trump_what_if(v, "Remove", ATTACKER)
+        self.assertIsNotNone(adv.outcome)
+        self.assertIn("3", adv.detail)
 
-    def test_both_bust_lower_total_wins(self):
-        self.assertEqual(solver.resolve_round_outcome(23, 25, 21), "WIN")
-        self.assertEqual(solver.resolve_round_outcome(25, 23, 21), "LOSS")
-        self.assertEqual(solver.resolve_round_outcome(24, 24, 21), "TIE")
-        self.assertEqual(solver.resolve_round_outcome(21, 22, 21), "WIN")
+    def test_advice_is_sorted(self):
+        v = View(player_cards=[9, 8, 10], dealer_up=[6], player_hand=["Happiness", "Return", "BetUp_1p"])
+        gains = [a.gain for a in odds.advise_trumps(v, ATTACKER)]
+        known = [g for g in gains if g is not None]
+        self.assertEqual(known, sorted(known, reverse=True))
+        self.assertIsNone(gains[-1])
 
-    def test_bust_outcome_agrees_when_you_are_bust(self):
-        for you in range(22, 35):
-            for opp in range(2, 35):
-                self.assertEqual(solver.bust_outcome(you, opp, 21),
-                                 solver.resolve_round_outcome(you, opp, 21))
-        self.assertEqual(solver.bust_outcome(20, 25, 21), "NOT_BUST")
+    def test_shield_assault_removes_shields_in_what_if(self):
+        v = View(player_cards=[7, 8], dealer_up=[9],
+                 player_table=["BetDown_1", "BetDown_1", "BetDown_1"],
+                 dealer_table=["BetUp_2"],
+                 player_hand=["ShieldAssault", "ShieldAssault_p"])
+        sa = odds.trump_what_if(v, "ShieldAssault", ATTACKER)
+        self.assertIn("Removes 3 Shields", sa.detail)
+        self.assertIn("you 3 / dealer 4", sa.detail)
+        expected = odds.analyze(View(player_cards=[7, 8], dealer_up=[9],
+                                     player_table=["ShieldAssault"], dealer_table=["BetUp_2"],
+                                     player_hand=["ShieldAssault_p"]), ATTACKER)
+        exp_best = expected.draw if expected.best == "draw" else expected.stay
+        self.assertAlmostEqual(sa.outcome.ev, exp_best.ev)
 
-    def test_best_card_for(self):
-        self.assertEqual(solver.best_card_for(14, [3, 7, 9], 21), 7)    # exact 21
-        self.assertEqual(solver.best_card_for(14, [3, 8, 9], 21), 3)    # largest that fits
-        self.assertEqual(solver.best_card_for(21, [3, 8, 9], 21), 3)    # all bust -> least bust
-        self.assertIsNone(solver.best_card_for(10, [], 21))
+        sap = odds.trump_what_if(v, "ShieldAssault_p", ATTACKER)
+        self.assertIn("Removes 2 Shields", sap.detail)
+        self.assertIn("you 2 / dealer 6", sap.detail)
 
+    def test_escape_dead_silence_curse_and_oblivion_scored(self):
+        v = View(player_cards=[9, 8, 6], dealer_up=[10],
+                 player_hand=["Escape", "DeadSilence", "Curse", "Oblivion"])
+        base = odds.analyze(v, ATTACKER)
+        base_best = base.draw if base.best == "draw" and base.draw is not None else base.stay
 
-class TestDrawOdds(unittest.TestCase):
-    def test_safe_and_bust_match_enumeration(self):
-        """Your next card is uniform over the deck, but the deck is the unseen cards
-        minus the opponent's hidden one.  Averaging over that hidden card must give the
-        same safe/bust split as the solver's 'all unseen cards' shortcut."""
-        for mine, opp, dead, target in SCENARIOS:
-            unseen = unseen_after(mine, opp, dead)
-            total = sum(mine)
-            safe = 0.0
-            for hidden in unseen:
-                deck = [c for c in unseen if c != hidden]
-                safe += sum(1 for c in deck if total + c <= target) / len(deck) / len(unseen)
-            safe_pct, bust_pct, perfect = solver.calculate_probabilities(unseen, total, target)
-            self.assertAlmostEqual(safe_pct / 100, safe, delta=EPS)
-            self.assertAlmostEqual(safe_pct + bust_pct, 100.0, delta=EPS)
-            self.assertEqual(sorted(perfect), [c for c in unseen if total + c == target])
+        esc = odds.trump_what_if(v, "Escape", ATTACKER)
+        self.assertIsNotNone(esc.outcome)
+        self.assertGreater(esc.gain, 0.5)
 
-    def test_empty_deck(self):
-        self.assertEqual(solver.calculate_probabilities([], 15, 21), (0.0, 0.0, []))
+        ds = odds.trump_what_if(View(player_cards=[7, 8], dealer_up=[9], player_hand=["DeadSilence"]),
+                                "DeadSilence", BOSS)
+        self.assertIsNotNone(ds.outcome)
+        self.assertGreater(ds.gain, 0.0)
 
+        curse = odds.trump_what_if(View(player_cards=[7, 8], dealer_up=[9], player_hand=["Curse"]),
+                                   "Curse", ATTACKER)
+        self.assertIsNotNone(curse.outcome)
+        self.assertIn("highest card", curse.detail)
 
-class TestOpponentDistribution(unittest.TestCase):
-    def test_stay_distribution_is_hidden_card_spread(self):
-        unseen = unseen_after([6, 10], [9])
-        dist = solver.opponent_total_distribution(9, unseen, 17, 21, behavior="stay")
-        assert_dist_close(self, dist, {9 + c: 1 / len(unseen) for c in unseen})
+        blocked_curse = odds.trump_what_if(View(player_cards=[7, 8], dealer_up=[9],
+                                                player_table=["DeadSilence"], player_hand=["Curse"]),
+                                           "Curse", ATTACKER)
+        self.assertIsNone(blocked_curse.outcome)
 
-    def test_auto_matches_brute_force(self):
-        for name, ai in AIS.items():
-            for mine, opp, dead, target in SCENARIOS:
-                unseen = unseen_after(mine, opp, dead)
-                you = sum(mine)
-                with self.subTest(ai=name, mine=mine, opp=opp, target=target):
-                    got = solver.opponent_total_distribution(
-                        sum(opp), unseen, ai.take_card_border, target,
-                        behavior="auto", banker_ai=ai, player_visible_total=you)
-                    want = ref_opp_distribution(
-                        sum(opp), unseen, lambda t: ai.draw_probability(t, you, target), target)
-                    assert_dist_close(self, got, want)
-                    self.assertAlmostEqual(sum(got.values()), 1.0, delta=EPS)
+        obl = odds.trump_what_if(v, "Oblivion", ATTACKER)
+        self.assertIsNotNone(obl.outcome)
+        self.assertAlmostEqual(obl.outcome.ev, 0.0)
+        self.assertAlmostEqual(obl.gain, -base_best.ev)
 
-    def test_known_hidden_card(self):
-        ai = AIS["grayzone"]
-        unseen = unseen_after([6, 10], [9], [4])  # 4 is the opponent's hidden card
-        got = solver.opponent_total_distribution(
-            9, unseen, 15, 21, behavior="auto", banker_ai=ai, player_visible_total=16, opp_hidden=4)
-        want = ref_opp_distribution(
-            9, unseen, lambda t: ai.draw_probability(t, 16, 21), 21, opp_hidden=4)
-        assert_dist_close(self, got, want)
-        stay = solver.opponent_total_distribution(9, unseen, 15, 21, behavior="stay", opp_hidden=4)
-        self.assertEqual(stay, {13: 1.0})
+    def test_return_keeps_returned_card_out_of_dealer_belief(self):
+        v = View(player_cards=[9, 10], dealer_up=[6], player_hand=["Return"])
+        init_belief = v.hidden_belief()
+        self.assertNotIn(10, init_belief)
+        adv = odds.trump_what_if(v, "Return", OPPONENTS["tricky_p"].settings)
+        expected = odds.analyze(View(player_cards=[9], dealer_up=[6], belief=init_belief),
+                                OPPONENTS["tricky_p"].settings)
+        exp_best = expected.draw if expected.best == "draw" else expected.stay
+        self.assertAlmostEqual(adv.outcome.ev, exp_best.ev)
+        # Returning with belief=None would have polluted belief with 10 and given a different EV
+        buggy = odds.analyze(View(player_cards=[9], dealer_up=[6]), OPPONENTS["tricky_p"].settings)
+        self.assertNotAlmostEqual(adv.outcome.ev, buggy.draw.ev, places=2)
 
-    def test_regression_hidden_card_is_never_skipped(self):
-        """Old bug: with the opponent showing 18 in the AI's 'gray zone', the solver let
-        the opponent 'stay' on its visible 18 — as if it had no face-down card at all.
-        The opponent's final total can never be below visible + smallest unseen card."""
-        ai = solver.BankerAI(15, 19, False, 16, 21, 1, 13)
-        unseen = unseen_after([4, 5], [10, 8])
-        dist = solver.opponent_total_distribution(18, unseen, 15, 21, banker_ai=ai,
-                                                  player_visible_total=9)
-        self.assertGreaterEqual(min(dist), 18 + min(unseen))
-        self.assertNotIn(18, dist)
-
-    def test_hit_once_draws_hidden_plus_one(self):
-        unseen = [1, 2, 3]
-        dist = solver.opponent_total_distribution(10, unseen, 17, 21, behavior="hit_once")
-        # hidden + one more card = any 2 of {1,2,3}: sums 3,4,5 each with prob 1/3
-        assert_dist_close(self, dist, {13: 1 / 3, 14: 1 / 3, 15: 1 / 3})
+        # Two-Up+ with no dealer face-up card still scores its +2 bet
+        v_empty = View(player_cards=[9, 10], dealer_up=[], player_hand=["BetUp_2x"])
+        tup = odds.trump_what_if(v_empty, "BetUp_2x", ATTACKER)
+        self.assertIsNotNone(tup.outcome)
+        self.assertIn("dealer 3", tup.detail)
 
 
-class TestStayHit(unittest.TestCase):
-    def test_stay_and_hit_match_brute_force(self):
-        for name, ai in AIS.items():
-            for mine, opp, dead, target in SCENARIOS:
-                unseen = unseen_after(mine, opp, dead)
-                you = sum(mine)
-                for behavior in ("auto", "stay"):
-                    with self.subTest(ai=name, mine=mine, opp=opp, target=target, behavior=behavior):
-                        stay, hit = solver.evaluate_stay_hit_outcomes(
-                            you, sum(opp), unseen, ai.take_card_border, target, behavior, banker_ai=ai)
-                        dp = lambda t, pv: ai.draw_probability(t, pv, target)  # noqa: E731
-                        assert_wtl_close(self, stay, ref_round(
-                            you, sum(opp), unseen, dp, target, you_hit=False,
-                            opp_stays=(behavior == "stay")))
-                        assert_wtl_close(self, hit, ref_round(
-                            you, sum(opp), unseen, dp, target, you_hit=True,
-                            opp_stays=(behavior == "stay")))
-                        for probs in (stay, hit):
-                            self.assertAlmostEqual(sum(probs.values()), 1.0, delta=EPS)
+class ReaderTablesTest(unittest.TestCase):
+    def test_opening_totals(self):
+        t = odds.opening_total_odds()
+        self.assertAlmostEqual(sum(t.values()), 1.0)
+        self.assertEqual(min(t), 3)
+        self.assertEqual(max(t), 21)
+        self.assertAlmostEqual(t[3], 2 / 110)
 
-    def test_known_hidden_card_matches_brute_force(self):
-        ai = AIS["tally_basic"]
-        mine, opp, hidden = [6, 10], [9], 4
-        unseen = unseen_after(mine, opp, [hidden])
-        dp = lambda t, pv: ai.draw_probability(t, pv, 21)  # noqa: E731
-        for behavior in ("auto", "stay"):
-            stay, hit = solver.evaluate_stay_hit_outcomes(
-                16, 9, unseen, 16, 21, behavior, banker_ai=ai, opp_hidden=hidden)
-            assert_wtl_close(self, stay, ref_round(16, 9, unseen, dp, 21, False, opp_hidden=hidden,
-                                                   opp_stays=(behavior == "stay")))
-            assert_wtl_close(self, hit, ref_round(16, 9, unseen, dp, 21, True, opp_hidden=hidden,
-                                                  opp_stays=(behavior == "stay")))
-
-    def test_obvious_cases(self):
-        # Opponent stayed showing 2 + hidden from {1}: total 3. You on 20 -> certain win.
-        unseen = [1]
-        stay, _ = solver.evaluate_stay_hit_outcomes(20, 2, unseen, 17, 21, "stay")
-        self.assertAlmostEqual(stay["win"], 1.0, delta=EPS)
-
-
-class TestLoveYourEnemy(unittest.TestCase):
-    def test_lucas_saw_round(self):
-        """Opponent on exactly 21: every card busts them, so LYE always busts them."""
-        unseen = [1, 2, 3, 5]
-        # opponent shows 18, hidden card known 3 -> 21
-        self.assertEqual(solver.love_your_enemy_bust_chance(18, unseen, 21, opp_hidden=3), 1.0)
-
-    def test_best_card_never_busts_when_a_safe_card_exists(self):
-        # Opponent shows 5; whatever the hidden card, a non-busting card remains.
-        unseen = unseen_after([10, 7], [5])
-        self.assertEqual(solver.love_your_enemy_bust_chance(5, unseen, 21), 0.0)
-
-    def test_outcomes_match_brute_force(self):
-        ai = AIS["grayzone"]
-        mine, opp, target = [10, 8], [9], 21
-        unseen = unseen_after(mine, opp)
-        you = sum(mine)
-        got = solver.love_your_enemy_outcomes(you, sum(opp), unseen, 15, target, banker_ai=ai)
-
-        want = {"win": 0.0, "tie": 0.0, "loss": 0.0}
-        for hidden in unseen:
-            rest = [c for c in unseen if c != hidden]
-            fits = [c for c in rest if sum(opp) + hidden + c <= target]
-            forced = max(fits) if fits else min(rest)
-            after = [c for c in rest if c != forced]
-            dist = ref_opp_distribution(
-                sum(opp) + forced, after, lambda t: ai.draw_probability(t, you, target),
-                target, opp_hidden=hidden)
-            for t, q in dist.items():
-                want[ref_outcome(you, t, target)] += q / len(unseen)
-        assert_wtl_close(self, got, want)
-        self.assertAlmostEqual(sum(got["forced_cards"].values()), 1.0, delta=EPS)
-
-
-class TestAdvice(unittest.TestCase):
-    def test_action_follows_clear_win_edge(self):
-        """Regression: advice once said 'HIT — can reach 21' while its own numbers showed
-        STAY winning 52.7% vs HIT 42.2%. A clear (>=5 point) edge must decide the action."""
-        intel = {"name": "Test Hoffman", "trumps": [], "stay_val": 17}
-        ai = solver.BANKER_AI_PROFILES["molded_mid"]
-        unseen = unseen_after([6, 10], [9], [4])
-        stay, hit = solver.evaluate_stay_hit_outcomes(16, 9, unseen, 17, 21, "auto",
-                                                      banker_ai=ai, opp_hidden=4)
-        self.assertGreater(stay["win"] - hit["win"], 0.05)
-        safe_pct, _, perfect = solver.calculate_probabilities(unseen, 16, 21)
-        _, advice = solver.generate_advice(16, 9, intel, unseen, 21, safe_pct, perfect,
-                                           10, 10, 10, 10, "auto", banker_ai=ai, opp_hidden=4)
-        action = [a for a in advice if a.startswith("ACTION:")]
-        self.assertEqual(len(action), 1, advice)
-        self.assertTrue(action[0].startswith("ACTION: STAY"), action[0])
-
-
-class TestQuickOdds(unittest.TestCase):
-    def test_matches_core_functions(self):
-        r = solver.quick_odds([6, 10], [9], ai_profile="tally_basic")
-        ai = solver.BANKER_AI_PROFILES["tally_basic"]
-        unseen = unseen_after([6, 10], [9])
-        stay, hit = solver.evaluate_stay_hit_outcomes(16, 9, unseen, ai.take_card_border, 21, "auto",
-                                                      banker_ai=ai)
-        assert_wtl_close(self, r["main"]["stay"], stay)
-        assert_wtl_close(self, r["main"]["hit"], hit)
-        self.assertEqual([row["target"] for row in r["targets"]], [17, 21, 24, 27])
-
-    def test_rejects_bad_input(self):
-        with self.assertRaises(ValueError):
-            solver.quick_odds([6, 6], [9])            # duplicate card
-        with self.assertRaises(ValueError):
-            solver.quick_odds([12], [9])              # out of range
-        with self.assertRaises(ValueError):
-            solver.quick_odds([6], [9], opp_hidden=6)  # hidden card already in your hand
-        with self.assertRaises(ValueError):
-            solver.quick_odds([6], [9], ai_profile="nope")
-
-
-class TestData(unittest.TestCase):
-    def test_rule_table_is_valid_json(self):
-        path = os.path.join(os.path.dirname(HERE), "hoffman_rule_table.json")
-        with open(path, encoding="utf-8") as f:
-            self.assertIsInstance(json.load(f), dict)
-
-    def test_opponent_trumps_exist_in_database(self):
-        names = set(solver.TRUMPS)
-        for opp in solver.OPPONENTS_NORMAL + solver.OPPONENTS_SURVIVAL + solver.OPPONENTS_SURVIVAL_PLUS + [
-                solver.BOSS_SURVIVAL_PLUS_MID, solver.BOSS_SURVIVAL_PLUS_FINAL]:
-            kits = [opp.get("trumps", [])] + [v.get("trumps", []) for v in opp.get("variants", {}).values()]
-            for kit in kits:
-                for t in kit:
-                    self.assertIn(t, names, f"{opp['name']}: unknown trump {t!r}")
+    def test_opening_bust(self):
+        b = odds.opening_bust_odds()
+        self.assertEqual(b[10], 0.0)                  # 11 is the highest card
+        self.assertAlmostEqual(b[21], 1.0)
+        values = [b[t] for t in sorted(b)]
+        self.assertEqual(values, sorted(values))      # never falls as the total rises
 
 
 if __name__ == "__main__":
