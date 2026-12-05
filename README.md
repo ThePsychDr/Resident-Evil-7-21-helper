@@ -245,3 +245,5 @@ values. Thanks to alphazolam's RE_RSZ templates, which made the RE7 data files r
 Not affiliated with or endorsed by Capcom. Resident Evil is a trademark of Capcom.
 
 If you build on this, please give credit.
+
+Free forever — if this saved you a Survival+ run, you can leave a tip on [Ko-fi](https://ko-fi.com/thepsychdr).
